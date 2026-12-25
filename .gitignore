@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.log
+.DS_Store
+Thumbs.db
+*.blend1
+.env
+.env.*
+!.env.example

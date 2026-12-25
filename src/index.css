@@ -1,0 +1,377 @@
+@import "tailwindcss";
+
+:root {
+  --safe-top: var(--rundot-safe-area-top, 0px);
+  --safe-right: var(--rundot-safe-area-right, 0px);
+  --safe-bottom: var(--rundot-safe-area-bottom, 0px);
+  --safe-left: var(--rundot-safe-area-left, 0px);
+  --ui-scale: 1;
+
+  --wood-dark: #28150c;
+  --wood-mid: #4e2d1b;
+  --wood-light: #7c4b2a;
+  --wood-border: #a26d3a;
+  --copper: #c8743c;
+  --brass: #d9a441;
+  --brass-bright: #f4cc6c;
+  --brass-deep: #8c5a18;
+  --parchment: #faf0d8;
+  --parchment-mid: #f0dfb9;
+  --parchment-dark: #e2c99d;
+  --ink: #321b0f;
+  --ink-soft: #5f3c26;
+  --frost: #cbe2f1;
+  --focus-gold: #ffd464;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: #1c120d;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  font-family: 'Nunito', system-ui, -apple-system, sans-serif;
+  color: var(--ink);
+}
+
+canvas {
+  display: block;
+  touch-action: none;
+}
+
+.font-display {
+  font-family: 'Fraunces', Georgia, serif;
+}
+
+/* Single-edge safe-area inset applied exactly once on the outer HUD layer */
+.safe-overlay {
+  padding-top: max(8px, var(--safe-top));
+  padding-right: max(10px, var(--safe-right));
+  padding-bottom: max(8px, var(--safe-bottom));
+  padding-left: max(10px, var(--safe-left));
+}
+
+/* Corner-anchored UI scale honoring settings.uiScale (0.90–1.15) */
+.ui-scale-tl {
+  transform: scale(var(--ui-scale));
+  transform-origin: top left;
+}
+.ui-scale-tr {
+  transform: scale(var(--ui-scale));
+  transform-origin: top right;
+}
+.ui-scale-bl {
+  transform: scale(var(--ui-scale));
+  transform-origin: bottom left;
+}
+.ui-scale-br {
+  transform: scale(var(--ui-scale));
+  transform-origin: bottom right;
+}
+.ui-scale-center {
+  transform: scale(var(--ui-scale));
+  transform-origin: center center;
+}
+
+/* Lightweight crisp paper shadow (zero live backdrop-blur or feTurbulence filters!) */
+.paper-drop {
+  filter: drop-shadow(0 5px 10px rgba(18, 9, 4, 0.42));
+}
+
+/* Perforated serrated bottom edge for cafe order receipt slips */
+.receipt-clip {
+  clip-path: polygon(
+    0% 0%, 100% 0%, 100% calc(100% - 8px),
+    95% 100%, 90% calc(100% - 7px),
+    85% 100%, 80% calc(100% - 7px),
+    75% 100%, 70% calc(100% - 7px),
+    65% 100%, 60% calc(100% - 7px),
+    55% 100%, 50% calc(100% - 7px),
+    45% 100%, 40% calc(100% - 7px),
+    35% 100%, 30% calc(100% - 7px),
+    25% 100%, 20% calc(100% - 7px),
+    15% 100%, 10% calc(100% - 7px),
+    5% 100%, 0% calc(100% - 8px)
+  );
+}
+
+.receipt-ruled {
+  background-image: repeating-linear-gradient(
+    180deg,
+    transparent 0px,
+    transparent 24px,
+    rgba(138, 96, 52, 0.14) 24px,
+    rgba(138, 96, 52, 0.14) 25px
+  );
+}
+
+/* Distinct, high-contrast golden focus ring for keyboard & gamepad navigation */
+:focus-visible {
+  outline: 3px solid var(--focus-gold);
+  outline-offset: 2px;
+  box-shadow:
+    0 0 0 5px rgba(34, 16, 6, 0.92),
+    0 0 14px rgba(255, 212, 100, 0.78);
+}
+
+button:focus:not(:focus-visible),
+[tabindex]:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* Aged stitched parchment for modals & crests */
+.cozy-parchment {
+  position: relative;
+  background-color: #f4e3c0;
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(128, 86, 44, 0.03) 0px,
+      rgba(128, 86, 44, 0.03) 1px,
+      transparent 1px,
+      transparent 18px
+    ),
+    radial-gradient(ellipse at top left, rgba(255, 251, 240, 0.9), transparent 65%),
+    linear-gradient(180deg, #fcf3de 0%, #f1e0bd 56%, #e4cb9f 100%);
+  border: 2px solid #6e4222;
+  box-shadow:
+    0 8px 20px rgba(14, 7, 3, 0.48),
+    inset 0 1px 0 rgba(255, 252, 244, 0.85),
+    inset 0 0 0 3px rgba(145, 96, 48, 0.16),
+    inset 0 -8px 18px rgba(128, 80, 38, 0.14);
+}
+
+.cozy-stitched::before {
+  content: '';
+  position: absolute;
+  inset: 4px;
+  border: 1px dashed rgba(132, 85, 42, 0.42);
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+/* Corner antique brass rivet dots (strictly transparent outside 3px radius!) */
+.cozy-rivets::after {
+  content: '';
+  position: absolute;
+  inset: 5px;
+  pointer-events: none;
+  background-repeat: no-repeat;
+  background-image:
+    radial-gradient(circle at 3px 3px, #f7d982 0px, #b37825 1.8px, #5c360c 2.6px, transparent 3.1px),
+    radial-gradient(circle at calc(100% - 3px) 3px, #f7d982 0px, #b37825 1.8px, #5c360c 2.6px, transparent 3.1px),
+    radial-gradient(circle at 3px calc(100% - 3px), #f7d982 0px, #b37825 1.8px, #5c360c 2.6px, transparent 3.1px),
+    radial-gradient(circle at calc(100% - 3px) calc(100% - 3px), #f7d982 0px, #b37825 1.8px, #5c360c 2.6px, transparent 3.1px);
+}
+
+/* Beveled dark walnut timber panel */
+.cozy-wood {
+  position: relative;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 200, 140, 0.03) 0px,
+      rgba(255, 200, 140, 0.03) 2px,
+      transparent 2px,
+      transparent 22px
+    ),
+    linear-gradient(180deg, #56321e 0%, #3a1f12 52%, #29150b 100%);
+  border: 2px solid #ab763c;
+  box-shadow:
+    0 7px 18px rgba(10, 5, 2, 0.6),
+    inset 0 1px 0 rgba(255, 220, 168, 0.34),
+    inset 0 -2px 4px rgba(12, 5, 2, 0.65);
+}
+
+/* Antique brushed brass button */
+.cozy-brass {
+  background: linear-gradient(180deg, #f3cd72 0%, #d39638 48%, #a6691e 100%);
+  border: 2px solid #59330c;
+  color: #2b1407;
+  box-shadow:
+    0 4px 10px rgba(12, 5, 2, 0.45),
+    inset 0 1px 0 rgba(255, 246, 208, 0.8),
+    inset 0 -2px 0 rgba(104, 58, 12, 0.45);
+}
+
+/* Warm ember primary CTA button */
+.cozy-cta {
+  background: linear-gradient(180deg, #e79634 0%, #bf661c 55%, #8f3f10 100%);
+  border: 2px solid #59260a;
+  color: #fff6e3;
+  text-shadow: 0 1px 2px rgba(42, 16, 4, 0.7);
+  box-shadow:
+    0 5px 14px rgba(24, 9, 2, 0.5),
+    inset 0 1px 0 rgba(255, 232, 178, 0.65),
+    inset 0 -2px 0 rgba(78, 29, 6, 0.5);
+}
+
+/* Metallic spring clip on top of the Order Slip */
+.cozy-brass-clip {
+  background: linear-gradient(180deg, #f7df94 0%, #cc9338 50%, #8a5617 100%);
+  border: 2px solid #4c2b0a;
+  box-shadow:
+    0 3px 6px rgba(20, 9, 3, 0.48),
+    inset 0 1px 0 rgba(255, 249, 224, 0.85);
+}
+
+/* Tactile button affordance */
+.cozy-btn {
+  transition: transform 100ms ease, filter 120ms ease;
+  cursor: pointer;
+}
+.cozy-btn:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+.cozy-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+.cozy-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* Custom warm brass range slider */
+input[type='range'].cozy-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 8px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #c98632 0%, #915c2d 100%);
+  border: 1px solid #6b411f;
+  cursor: pointer;
+}
+input[type='range'].cozy-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #f8de8c 0%, #cc8b2c 100%);
+  border: 2px solid #4e2b0d;
+  box-shadow: 0 2px 4px rgba(15, 7, 2, 0.45);
+}
+input[type='range'].cozy-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #f8de8c 0%, #cc8b2c 100%);
+  border: 2px solid #4e2b0d;
+  box-shadow: 0 2px 4px rgba(15, 7, 2, 0.45);
+}
+
+@keyframes gentlePulse {
+  0%, 100% { transform: scale(1); opacity: 0.94; }
+  50% { transform: scale(1.045); opacity: 1; }
+}
+
+@keyframes floatUpFade {
+  0% { transform: translate(-50%, 4px); opacity: 0; }
+  14% { opacity: 1; transform: translate(-50%, 0); }
+  80% { opacity: 1; }
+  100% { transform: translate(-50%, -28px); opacity: 0; }
+}
+
+@keyframes dayBannerLife {
+  0% { transform: translate(-50%, -12px) scale(0.94); opacity: 0; }
+  16% { transform: translate(-50%, 0) scale(1); opacity: 1; }
+  78% { transform: translate(-50%, 0) scale(1); opacity: 1; }
+  100% { transform: translate(-50%, -10px) scale(0.97); opacity: 0; }
+}
+
+@keyframes scorePopFloat {
+  0% { transform: translate(-50%, -50%) scale(0.72); opacity: 0; }
+  16% { transform: translate(-50%, -62%) scale(1.08); opacity: 1; }
+  30% { transform: translate(-50%, -68%) scale(1); opacity: 1; }
+  100% { transform: translate(-50%, -135%) scale(0.95); opacity: 0; }
+}
+
+@keyframes scorePopCalm {
+  0% { transform: translate(-50%, -60%); opacity: 0; }
+  15% { opacity: 1; }
+  82% { opacity: 1; }
+  100% { transform: translate(-50%, -60%); opacity: 0; }
+}
+
+.animate-gentle-pulse {
+  animation: gentlePulse 1.8s ease-in-out infinite;
+}
+
+.animate-float-up {
+  animation: floatUpFade 1.8s ease-out forwards;
+}
+
+.animate-day-banner {
+  animation: dayBannerLife 1.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-score-pop {
+  animation: scorePopFloat 1.25s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Reduced motion & reduced flashing overrides */
+[data-reduced-motion='true'] .animate-gentle-pulse,
+[data-reduced-motion='true'] .animate-pulse,
+[data-reduced-motion='true'] .animate-bounce {
+  animation: none !important;
+}
+
+[data-reduced-motion='true'] .animate-score-pop,
+[data-reduced-motion='true'] .animate-day-banner {
+  animation: scorePopCalm 1.1s ease-out forwards;
+}
+
+[data-reduce-flashing='true'] .animate-pulse {
+  animation: none !important;
+  opacity: 0.9 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-gentle-pulse,
+  .animate-pulse,
+  .animate-bounce {
+    animation: none !important;
+  }
+  .animate-score-pop,
+  .animate-day-banner {
+    animation: scorePopCalm 1.1s ease-out forwards;
+  }
+}
+
+.ui-scrollable {
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Compact layout tuning for mobile landscape (e.g. 844x390) */
+@media (max-height: 460px) {
+  .safe-overlay {
+    padding-top: max(4px, var(--safe-top));
+    padding-right: max(6px, var(--safe-right));
+    padding-bottom: max(4px, var(--safe-bottom));
+    padding-left: max(6px, var(--safe-left));
+  }
+  .compact-hide-short {
+    display: none !important;
+  }
+  .compact-slip {
+    width: 178px !important;
+  }
+  .compact-slip-step {
+    padding-top: 1.5px !important;
+    padding-bottom: 1.5px !important;
+    font-size: 10px !important;
+  }
+  .compact-bottom-bar {
+    flex-wrap: nowrap !important;
+    gap: 6px !important;
+    align-items: center !important;
+  }
+}
