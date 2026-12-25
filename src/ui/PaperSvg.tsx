@@ -20,6 +20,18 @@ export type { GameIconName };
 
 const iconUrlCache = new Map<GameIconName, string>();
 
+export function hydrateIconCache(urls: Partial<Record<GameIconName, string>>): void {
+  for (const [name, url] of Object.entries(urls) as Array<[GameIconName, string | undefined]>) {
+    if (url) {
+      iconUrlCache.set(name, url);
+    }
+  }
+}
+
+export function clearIconCache(): void {
+  iconUrlCache.clear();
+}
+
 export function resourceToIcon(id: ResourceId): GameIconName {
   switch (id) {
     case 'cups':
@@ -84,10 +96,9 @@ export const GameIcon: React.FC<{
   alt?: string;
   className?: string;
 }> = React.memo(({ name, alt = '', className = 'h-5 w-5' }) => {
+  const cachedInitial = iconUrlCache.get(name) ?? null;
   const [failed, setFailed] = useState(false);
-  const [src, setSrc] = useState<string>(
-    () => iconUrlCache.get(name) ?? `./cdn-assets/${getIconCdnPath(name)}`,
-  );
+  const [src, setSrc] = useState<string | null>(cachedInitial);
 
   useEffect(() => {
     setFailed(false);
@@ -97,19 +108,27 @@ export const GameIcon: React.FC<{
       return;
     }
     let cancelled = false;
-    setSrc(`./cdn-assets/${getIconCdnPath(name)}`);
-    void resolveCdnAssetUrl(getIconCdnPath(name)).then((url) => {
-      iconUrlCache.set(name, url);
-      if (!cancelled) {
-        setSrc(url);
-      }
-    });
+    setSrc(null);
+    void resolveCdnAssetUrl(getIconCdnPath(name))
+      .then((url) => {
+        if (!url) return;
+        iconUrlCache.set(name, url);
+        if (!cancelled) {
+          setFailed(false);
+          setSrc(url);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFailed(true);
+        }
+      });
     return () => {
       cancelled = true;
     };
   }, [name]);
 
-  if (failed) {
+  if (failed || !src) {
     return <FallbackIcon name={name} className={className} />;
   }
 
@@ -119,7 +138,7 @@ export const GameIcon: React.FC<{
       alt={alt}
       aria-hidden={alt === ''}
       draggable={false}
-      decoding="async"
+      decoding="sync"
       onError={() => setFailed(true)}
       className={`${className} shrink-0 select-none object-contain`}
     />

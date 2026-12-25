@@ -1,4 +1,8 @@
-import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  preloadAllAssets,
+  type PreloadedAssetBundle,
+} from './game/assets/AssetPreloader';
 import { SoundEngine } from './game/audio/SoundEngine';
 import { GameStore } from './game/core/GameStore';
 import { topScreen } from './game/core/ScreenStack';
@@ -14,11 +18,13 @@ import {
   cloudGetItem,
   cloudSetItem,
   initPlatform,
+  reportPreloaderProgress,
   submitLeaderboardScore,
   subscribeLifecycles,
 } from './sdk/rundot';
 import { BottomHudBar } from './ui/BottomHudBar';
 import { FloatingScorePops } from './ui/FloatingScorePops';
+import { LoadingScreen } from './ui/LoadingScreen';
 import {
   DaySummaryModal,
   RecipeBookModal,
@@ -27,7 +33,7 @@ import {
   UpgradeShopModal,
 } from './ui/Modals';
 import { OrderClipboard } from './ui/OrderClipboard';
-import { TornParchmentCard } from './ui/PaperSvg';
+import { clearIconCache, TornParchmentCard } from './ui/PaperSvg';
 import {
   ConfirmQuitDialog,
   CreditsModal,
@@ -51,10 +57,26 @@ function createBackend(isRunHost: boolean): StorageBackend {
   return new LocalStorageBackend();
 }
 
+interface BootState {
+  phase: 'loading' | 'error' | 'fading' | 'ready';
+  progress: number;
+  stageText: string;
+  failedRequired: string[];
+}
+
 export const App: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sceneRef = useRef<KioskScene | null>(null);
   const saveRepoRef = useRef<SaveRepository | null>(null);
+  const pendingBundleRef = useRef<PreloadedAssetBundle | null>(null);
+  const mountedRef = useRef(true);
+  const [bootAttempt, setBootAttempt] = useState(0);
+  const [boot, setBoot] = useState<BootState>({
+    phase: 'loading',
+    progress: 0.02,
+    stageText: 'Connecting to kiosk…',
+    failedRequired: [],
+  });
   const [dayBanner, setDayBanner] = useState<{ key: number; day: number; tempC: number } | null>(null);
 
   const state = useSyncExternalStore(gameStore.subscribe, gameStore.getSnapshot);
@@ -62,7 +84,7 @@ export const App: React.FC = () => {
   const isPlayingTop = currentTop === 'playing';
   const showHudLayer = state.screenStack.includes('playing');
 
-  const dispatch = (cmd: GameCommand) => {
+  const dispatch = useCallback((cmd: GameCommand) => {
     soundEngine.unlock();
     if (cmd.type === 'START_BREW' || (cmd.type === 'INTERACT_STATION' && cmd.stationId === 'brew-lever')) {
       sceneRef.current?.triggerLeverAnim();
@@ -71,24 +93,29 @@ export const App: React.FC = () => {
       sceneRef.current?.triggerCrankAnim();
     }
     gameStore.dispatch(cmd);
-  };
+  }, []);
 
-  useEffect(() => {
-    if (!dayBanner) return;
-    const tid = window.setTimeout(() => setDayBanner(null), 1500);
-    return () => window.clearTimeout(tid);
-  }, [dayBanner]);
-
-  useEffect(() => {
+  const finalizeSceneMount = useCallback(async (bundle: PreloadedAssetBundle, isCancelled: () => boolean) => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || isCancelled()) return;
 
-    let unmounted = false;
-    let unsubLifecycles: (() => void) | null = null;
-    let unsubEvents: (() => void) | null = null;
-    let unsubKeys: (() => void) | null = null;
+    setBoot((prev) => ({
+      ...prev,
+      phase: 'loading',
+      progress: 0.98,
+      stageText: 'Warming the hearth lights…',
+      failedRequired: [],
+    }));
+    void reportPreloaderProgress(0.98, 'Warming the hearth lights…');
 
-    // 1. Start Three.js 2.5D scene immediately so first playable frame renders fast
+    // Hydrate pre-downloaded audio bytes so first unlock plays real CC0 music & foley instantly
+    soundEngine.setPreloadedAudio(bundle.audioBuffers);
+
+    // Mount Three.js 2.5D scene synchronously with preloaded models & textures (zero pop-in)
+    if (sceneRef.current) {
+      sceneRef.current.dispose();
+      sceneRef.current = null;
+    }
     const kioskScene = new KioskScene({
       canvas,
       isMobile: gameStore.getState().isMobile,
@@ -99,11 +126,62 @@ export const App: React.FC = () => {
         soundEngine.unlock();
         gameStore.dispatch({ type: 'INTERACT_STATION', stationId });
       },
+      preloadedAssets: bundle,
     });
     sceneRef.current = kioskScene;
 
-    // 2. Wire domain events to Audio, SaveRepository, Day Banner & RUN.world Leaderboard
-    unsubEvents = gameStore.subscribeEvents((ev) => {
+    await kioskScene.warmUpGpu();
+    if (isCancelled()) {
+      kioskScene.dispose();
+      if (sceneRef.current === kioskScene) sceneRef.current = null;
+      return;
+    }
+
+    setBoot({
+      phase: 'fading',
+      progress: 1,
+      stageText: 'Open for business!',
+      failedRequired: [],
+    });
+    void reportPreloaderProgress(1, 'Open for business!');
+
+    const fadeMs = gameStore.getState().settings.reducedMotion ? 0 : 320;
+    window.setTimeout(() => {
+      if (!mountedRef.current || isCancelled()) return;
+      setBoot((prev) => (prev.phase === 'fading' ? { ...prev, phase: 'ready' } : prev));
+    }, fadeMs);
+  }, []);
+
+  const handleRetryBoot = useCallback(() => {
+    clearIconCache();
+    pendingBundleRef.current?.disposeIcons();
+    pendingBundleRef.current = null;
+    setBoot({
+      phase: 'loading',
+      progress: 0.02,
+      stageText: 'Retrying kiosk supplies…',
+      failedRequired: [],
+    });
+    setBootAttempt((n) => n + 1);
+  }, []);
+
+  const handleContinueAnyway = useCallback(() => {
+    const bundle = pendingBundleRef.current;
+    if (!bundle) return;
+    void finalizeSceneMount(bundle, () => !mountedRef.current);
+  }, [finalizeSceneMount]);
+
+  useEffect(() => {
+    if (!dayBanner) return;
+    const tid = window.setTimeout(() => setDayBanner(null), 1500);
+    return () => window.clearTimeout(tid);
+  }, [dayBanner]);
+
+  // Wire domain events & keyboard controls once
+  useEffect(() => {
+    mountedRef.current = true;
+
+    const unsubEvents = gameStore.subscribeEvents((ev) => {
       soundEngine.handleEvent(ev);
       if (ev.type === 'day:started') {
         const cur = gameStore.getState();
@@ -150,35 +228,75 @@ export const App: React.FC = () => {
       }
     });
 
-    // 3. Keyboard shortcuts (desktop) wired cleanly to ScreenStack
-    unsubKeys = attachKeyboardControls({
+    const unsubKeys = attachKeyboardControls({
       onCommand: (cmd) => dispatch(cmd),
       getTopScreen: () => topScreen(gameStore.getState().screenStack),
       onUnlockAudio: () => soundEngine.unlock(),
     });
 
-    // 4. Async RUN.world platform init + cloud save hydration
-    void initPlatform().then(async (ctx) => {
-      if (unmounted) return;
+    return () => {
+      mountedRef.current = false;
+      unsubEvents();
+      unsubKeys();
+      sceneRef.current?.dispose();
+      sceneRef.current = null;
+      pendingBundleRef.current?.disposeIcons();
+      pendingBundleRef.current = null;
+    };
+  }, [dispatch]);
+
+  // Deterministic Load-All-Assets-First boot sequence
+  useEffect(() => {
+    let cancelled = false;
+    let unsubLifecycles: (() => void) | null = null;
+    let activeBundle: PreloadedAssetBundle | null = null;
+
+    const runBoot = async () => {
+      // 1. Initialize RUN.world platform FIRST so CDN resolution & storage never race
+      const ctx = await initPlatform();
+      if (cancelled) return;
       gameStore.dispatch({ type: 'SET_MOBILE', isMobile: ctx.isMobile });
-      kioskScene.setMobile(ctx.isMobile);
 
       const repo = new SaveRepository(createBackend(ctx.isRunHost));
       repo.bindStateProvider(() => gameStore.getState());
       saveRepoRef.current = repo;
 
-      const loaded = await repo.load();
-      if (unmounted) return;
-      if (loaded) {
-        gameStore.hydrate({
-          profile: loaded.profile,
-          currentDay: loaded.campaign.currentDay,
-          bestDay: loaded.campaign.bestDay,
-          settings: loaded.settings,
-        });
-        soundEngine.updateSettings(loaded.settings);
+      // 2. Load ALL assets + hydrate cloud save in parallel
+      const [bundle, loadedSave] = await Promise.all([
+        preloadAllAssets({
+          isCancelled: () => cancelled,
+          onProgress: (p) => {
+            if (cancelled) return;
+            setBoot((prev) => ({
+              ...prev,
+              phase: 'loading',
+              progress: Math.max(prev.progress, p.progress),
+              stageText: p.stageText,
+            }));
+          },
+        }),
+        repo.load(),
+      ]);
+
+      if (cancelled) {
+        bundle.disposeIcons();
+        return;
       }
 
+      activeBundle = bundle;
+      pendingBundleRef.current = bundle;
+
+      if (loadedSave) {
+        gameStore.hydrate({
+          profile: loadedSave.profile,
+          currentDay: loadedSave.campaign.currentDay,
+          bestDay: loadedSave.campaign.bestDay,
+          settings: loadedSave.settings,
+        });
+        soundEngine.updateSettings(loadedSave.settings);
+      }
+
+      // 3. Subscribe RUN.world lifecycles (pause, resume, sleep, back button, device resize)
       unsubLifecycles = subscribeLifecycles({
         onPause: () => {
           if (topScreen(gameStore.getState().screenStack) === 'playing') {
@@ -225,27 +343,46 @@ export const App: React.FC = () => {
           // CSS vars --rundot-safe-area-* update automatically on :root
         },
         onDeviceChanged: () => {
-          kioskScene.handleResize();
+          sceneRef.current?.handleResize();
         },
       });
-    });
+
+      // 4. Pause on error screen if any required 3D model / texture / icon failed after retries
+      if (bundle.stats.failedRequired.length > 0) {
+        setBoot({
+          phase: 'error',
+          progress: 1,
+          stageText: 'Some kiosk supplies failed to load.',
+          failedRequired: bundle.stats.failedRequired,
+        });
+        return;
+      }
+
+      // 5. Mount KioskScene + warm up shaders & initial shadow bake before revealing TitleScreen
+      await finalizeSceneMount(bundle, () => cancelled);
+    };
+
+    void runBoot();
 
     return () => {
-      unmounted = true;
+      cancelled = true;
       unsubLifecycles?.();
-      unsubEvents?.();
-      unsubKeys?.();
-      kioskScene.dispose();
-      sceneRef.current = null;
+      if (activeBundle && pendingBundleRef.current === activeBundle) {
+        activeBundle.disposeIcons();
+        pendingBundleRef.current = null;
+      }
     };
-  }, []);
+  }, [bootAttempt, finalizeSceneMount]);
 
   const rootStyle = {
     '--ui-scale': String(state.settings.uiScale),
   } as React.CSSProperties;
 
+  const isBootReady = boot.phase === 'ready';
+  const showLoadingOverlay = boot.phase !== 'ready';
+
   const renderOverlayScreen = (screen: ScreenId, idx: number) => {
-    const isTop = idx === state.screenStack.length - 1;
+    const isTop = isBootReady && idx === state.screenStack.length - 1;
     const key = `${screen}-${idx}`;
     switch (screen) {
       case 'title':
@@ -283,15 +420,17 @@ export const App: React.FC = () => {
       {/* Real-Time 2.5D Hybrid Three.js Canvas */}
       <canvas
         ref={canvasRef}
-        aria-hidden={!isPlayingTop}
-        className={`absolute inset-0 h-full w-full ${isPlayingTop ? '' : 'pointer-events-none'}`}
+        aria-hidden={!isBootReady || !isPlayingTop}
+        className={`absolute inset-0 h-full w-full ${
+          isBootReady && isPlayingTop ? '' : 'pointer-events-none'
+        }`}
       />
 
       {/* Projected Floating Score Pops (subscribed to FeedbackSystem) */}
-      {showHudLayer && <FloatingScorePops />}
+      {isBootReady && showHudLayer && <FloatingScorePops />}
 
       {/* Non-blocking 1.4s Torn-Paper Day Banner on shift start */}
-      {dayBanner && isPlayingTop && (
+      {isBootReady && dayBanner && isPlayingTop && (
         <div
           key={dayBanner.key}
           role="status"
@@ -307,7 +446,7 @@ export const App: React.FC = () => {
       )}
 
       {/* Active Gameplay HUD Overlay (inert + aria-hidden whenever any overlay sits above it) */}
-      {showHudLayer && (
+      {isBootReady && showHudLayer && (
         <div
           inert={!isPlayingTop}
           aria-hidden={!isPlayingTop}
@@ -355,8 +494,23 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Screen Stack Layer */}
-      {state.screenStack.map((screen, idx) => renderOverlayScreen(screen, idx))}
+      {/* Screen Stack Layer (mounted only once loading screen finishes/fades out) */}
+      {boot.phase === 'fading' || boot.phase === 'ready'
+        ? state.screenStack.map((screen, idx) => renderOverlayScreen(screen, idx))
+        : null}
+
+      {/* Cozy Storybook Loading Screen covering boot until all assets + GPU warm-up complete */}
+      {showLoadingOverlay && (
+        <LoadingScreen
+          progress={boot.progress}
+          stageText={boot.stageText}
+          fadingOut={boot.phase === 'fading'}
+          failedRequired={boot.phase === 'error' ? boot.failedRequired : []}
+          reducedMotion={state.settings.reducedMotion}
+          onRetry={handleRetryBoot}
+          onContinueAnyway={handleContinueAnyway}
+        />
+      )}
     </div>
   );
 };

@@ -3,7 +3,8 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type { CustomerArchetypeId, GameState, StationId } from '../types';
 import { getNextStep } from '../domain/OrderSystem';
 import { feedbackSystem } from '../feel/FeedbackSystem';
-import { loadKioskModels, loadTextureSafe } from './AssetLoader';
+import type { PreloadedAssetBundle, PreloadStats } from '../assets/AssetPreloader';
+import { enforceMaterialColorSpaces, loadKioskModels, loadTextureSafe } from './AssetLoader';
 import {
   addStorybookOutline,
   makeDialTexture,
@@ -211,11 +212,23 @@ export class KioskScene {
   private spigotAnchor = new THREE.Vector3(-0.64, 0.49, 0.10);
   private coinJarAnchor = new THREE.Vector3(2.58, 0.52, 0.22);
   private mallowJarAnchor = new THREE.Vector3(-2.28, 0.46, 0.44);
+  private boilerVentAnchor = new THREE.Vector3(-1.52, 1.32, -0.05);
   private hasGlbPourStream = false;
+
+  // Asset readiness & GPU capability tracking
+  private maxAnisotropy = 4;
+  private assetsReady = false;
+  private modelsLoaded = 0;
+  private assetStats: PreloadStats | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private ownedCanvasParent: HTMLElement | null = null;
 
   // Pre-allocated scratch vectors/colors (ZERO per-frame GC in loop/syncVisuals)
   private tmpVecA = new THREE.Vector3();
   private tmpColorA = new THREE.Color();
+  private whiteColor = new THREE.Color('#ffffff');
+  private portraitWarmColor = new THREE.Color('#ffe8cb');
+  private portraitFrostColor = new THREE.Color('#cde2f7');
   private frostTintColor = new THREE.Color('#c8e6ff');
   private frostEmissiveColor = new THREE.Color('#7eb9e8');
   private warmServeColor = new THREE.Color('#ffcf8f');
@@ -233,10 +246,15 @@ export class KioskScene {
   // Procedural fallback pour stream (used only if GLB doesn't ship BrewPourStream)
   private fallbackPourStream: THREE.Mesh | null = null;
 
-  // Snow & VFX pools
+  // Snow, interior lantern motes & VFX pools
   private snowPoints!: THREE.Points;
   private snowPositions!: Float32Array;
   private snowCount = 240;
+  private motePoints!: THREE.Points;
+  private motePositions!: Float32Array;
+  private motePhases!: Float32Array;
+  private moteCount = 28;
+  private boilerSteamPool: SteamParticle[] = [];
   private steamPool: SteamParticle[] = [];
   private sparklePool: SparkleParticle[] = [];
   private mallowPool: ArcParticle[] = [];
@@ -293,12 +311,17 @@ export class KioskScene {
     getState: () => GameState;
     onTick: (deltaMs: number) => void;
     onInteractStation: (stationId: StationId) => void;
+    preloadedAssets?: PreloadedAssetBundle | null;
   }) {
     this.isMobile = options.isMobile;
     this.getState = options.getState;
     this.onTick = options.onTick;
     this.onInteractStation = options.onInteractStation;
     this.snowCount = this.isMobile ? 140 : 240;
+    this.moteCount = this.isMobile ? 16 : 28;
+    this.ownedCanvasParent = options.canvas.parentElement;
+
+    const initialSize = this.getViewportSize();
 
     this.renderer = new THREE.WebGLRenderer({
       canvas: options.canvas,
@@ -306,14 +329,21 @@ export class KioskScene {
       powerPreference: 'high-performance',
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 2));
-    this.renderer.setSize(window.innerWidth, window.innerHeight, false);
+    this.renderer.setSize(initialSize.w, initialSize.h, false);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.12;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
+    this.maxAnisotropy = Math.min(
+      this.renderer.capabilities.getMaxAnisotropy(),
+      this.isMobile ? 4 : 8,
+    );
+
+    // Disable shadow maps on Android WebView to avoid Pixel 10 Pro / Android 17 WebGL context loss
     const isAndroidDevice =
       typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
-    this.renderer.shadowMap.enabled = !isAndroidDevice;
+    const glMaxTexSize = this.renderer.capabilities.maxTextureSize ?? 2048;
+    this.renderer.shadowMap.enabled = !isAndroidDevice && glMaxTexSize >= 2048;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
 
@@ -322,7 +352,7 @@ export class KioskScene {
     this.scene.fog = new THREE.Fog('#25394d', 11, 22);
 
     // Tightened near/far planes (12x depth precision to eliminate z-fighting)
-    this.camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 1.2, 20.0);
+    this.camera = new THREE.PerspectiveCamera(48, initialSize.w / initialSize.h, 1.2, 20.0);
     this.camera.position.set(0, this.camBaseY, this.camBaseZ);
     this.camera.lookAt(0, 0.80, -0.35);
 
@@ -333,9 +363,10 @@ export class KioskScene {
     this.setupLights();
     this.buildDepthPlanes();
     this.buildSnowSystem();
+    this.buildLanternMotes();
     this.buildVfxPools();
     this.buildHitboxes();
-    this.adjustCameraForAspect();
+    this.adjustCameraForAspect(initialSize.w, initialSize.h);
 
     // Sync FeedbackSystem bursts to particle sparkle pool
     this.unsubBursts = feedbackSystem.subscribeBursts((tier) => {
@@ -362,6 +393,10 @@ export class KioskScene {
           shadowUpdatesCount: this.shadowUpdatesCount,
           cameraNear: this.camera.near,
           cameraFar: this.camera.far,
+          assetsReady: this.assetsReady,
+          modelsLoaded: this.modelsLoaded,
+          maxAnisotropy: this.maxAnisotropy,
+          assetStats: this.assetStats,
         }),
       };
     }
@@ -373,8 +408,9 @@ export class KioskScene {
       e.preventDefault();
     };
     this.boundContextRestored = () => {
+      const size = this.getViewportSize();
       this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 2));
-      this.renderer.setSize(window.innerWidth, window.innerHeight, false);
+      this.renderer.setSize(size.w, size.h, false);
       this.shadowDirty = true;
     };
 
@@ -385,10 +421,63 @@ export class KioskScene {
     dom.addEventListener('webglcontextrestored', this.boundContextRestored);
     window.addEventListener('resize', this.boundResize);
 
-    // Kick off async asset loading (non-blocking first frame)
-    void this.loadAssets();
+    if (typeof ResizeObserver !== 'undefined' && this.ownedCanvasParent) {
+      this.resizeObserver = new ResizeObserver(() => this.handleResize());
+      this.resizeObserver.observe(this.ownedCanvasParent);
+    }
+
+    // Mount preloaded assets synchronously (zero pop-in!), or fallback to async load
+    if (options.preloadedAssets) {
+      this.assetStats = options.preloadedAssets.stats;
+      this.mountAssets(
+        options.preloadedAssets.models,
+        options.preloadedAssets.textures.backdrop,
+        options.preloadedAssets.textures.midground,
+        options.preloadedAssets.textures.customers['regular-commuter'] ?? null,
+        options.preloadedAssets.textures.customers['busy-commuter'] ?? null,
+        options.preloadedAssets.textures.customers['sweet-tooth'] ?? null,
+      );
+    } else {
+      void this.loadAssets();
+    }
 
     this.renderer.setAnimationLoop(() => this.loop());
+  }
+
+  private getViewportSize(): { w: number; h: number } {
+    const w = this.ownedCanvasParent?.clientWidth || window.innerWidth || 1280;
+    const h = this.ownedCanvasParent?.clientHeight || window.innerHeight || 720;
+    return { w: Math.max(1, w), h: Math.max(1, h) };
+  }
+
+  /**
+   * Pre-compiles WebGL shaders, bakes the initial fitted shadow map, and renders one clean frame
+   * while the loading screen is still covering the canvas so the reveal has zero stutter or flash.
+   */
+  public async warmUpGpu(): Promise<void> {
+    if (this.disposed) return;
+    try {
+      if (typeof this.renderer.compileAsync === 'function') {
+        await this.renderer.compileAsync(this.scene, this.camera);
+      } else {
+        this.renderer.compile(this.scene, this.camera);
+      }
+    } catch {
+      try {
+        this.renderer.compile(this.scene, this.camera);
+      } catch {
+        // Proceed with first render below
+      }
+    }
+    if (this.disposed) return;
+
+    this.syncVisuals(0, typeof performance !== 'undefined' ? performance.now() : Date.now());
+    if (this.renderer.shadowMap.enabled) {
+      this.renderer.shadowMap.needsUpdate = true;
+      this.shadowDirty = false;
+      this.shadowUpdatesCount++;
+    }
+    this.renderer.render(this.scene, this.camera);
   }
 
   private setupEnvironmentIBL(): void {
@@ -417,7 +506,7 @@ export class KioskScene {
 
     const envRT = pmrem.fromScene(envScene, 0.04);
     this.scene.environment = envRT.texture;
-    this.scene.environmentIntensity = 0.72;
+    this.scene.environmentIntensity = 0.78;
 
     envScene.dispose();
     pmrem.dispose();
@@ -425,17 +514,19 @@ export class KioskScene {
   }
 
   private setupLights(): void {
-    const hemi = new THREE.HemisphereLight('#ffe0bc', '#422514', 0.72);
+    const hemi = new THREE.HemisphereLight('#ffe4c4', '#4d2b16', 0.78);
     this.scene.add(hemi);
 
-    // Single fitted warm shadow-casting DirectionalLight (lean 1024x1024 shadow map)
-    this.sunKeyLight = new THREE.DirectionalLight('#ffdfb0', 1.72);
+    // Single fitted warm shadow-casting DirectionalLight (crisp 2048 desktop / 1024 mobile)
+    const shadowRes = this.isMobile ? 1024 : 2048;
+    this.sunKeyLight = new THREE.DirectionalLight('#ffdfb0', 1.82);
     this.sunKeyLight.position.set(-1.8, 4.6, 3.8);
     this.sunKeyLight.target.position.set(0, 0.35, 0.15);
     this.sunKeyLight.castShadow = this.renderer.shadowMap.enabled;
-    this.sunKeyLight.shadow.mapSize.set(1024, 1024);
-    this.sunKeyLight.shadow.bias = -0.0004;
-    this.sunKeyLight.shadow.normalBias = 0.02;
+    this.sunKeyLight.shadow.mapSize.set(shadowRes, shadowRes);
+    this.sunKeyLight.shadow.radius = 2.5;
+    this.sunKeyLight.shadow.bias = -0.00035;
+    this.sunKeyLight.shadow.normalBias = 0.018;
     const sc = this.sunKeyLight.shadow.camera;
     sc.near = 1.0;
     sc.far = 14.0;
@@ -522,25 +613,61 @@ export class KioskScene {
   private buildSnowSystem(): void {
     const geo = new THREE.BufferGeometry();
     this.snowPositions = new Float32Array(this.snowCount * 3);
+    const colors = new Float32Array(this.snowCount * 3);
     for (let i = 0; i < this.snowCount; i++) {
+      const z = -5.5 + Math.random() * 4.4;
+      const depthNorm = (z + 5.5) / 4.4; // 0 = far, 1 = near
       this.snowPositions[i * 3] = (Math.random() - 0.5) * 10;
       this.snowPositions[i * 3 + 1] = Math.random() * 6.0 - 0.5;
-      this.snowPositions[i * 3 + 2] = -5.5 + Math.random() * 4.4;
+      this.snowPositions[i * 3 + 2] = z;
+      // Subtle cool-far to bright-near snowflake luminance for depth without extra draw calls
+      const brightness = 0.62 + depthNorm * 0.38;
+      colors[i * 3] = brightness * 0.9;
+      colors[i * 3 + 1] = brightness * 0.95;
+      colors[i * 3 + 2] = brightness;
     }
     geo.setAttribute('position', new THREE.BufferAttribute(this.snowPositions, 3));
-    const snowTex = makeSoftCircleTexture('rgba(240,248,255,0.95)', 'rgba(220,238,255,0)');
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    const snowTex = makeSoftCircleTexture('rgba(244,250,255,0.96)', 'rgba(220,238,255,0)');
     const mat = new THREE.PointsMaterial({
-      color: '#f2f8ff',
-      size: 0.14,
+      size: 0.145,
       map: snowTex,
+      vertexColors: true,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.88,
       depthWrite: false,
     });
     this.snowPoints = new THREE.Points(geo, mat);
     this.snowPoints.renderOrder = 2;
     this.scene.add(this.snowPoints);
     this.disposables.push(geo, snowTex, mat);
+  }
+
+  private buildLanternMotes(): void {
+    const geo = new THREE.BufferGeometry();
+    this.motePositions = new Float32Array(this.moteCount * 3);
+    this.motePhases = new Float32Array(this.moteCount);
+    for (let i = 0; i < this.moteCount; i++) {
+      this.motePositions[i * 3] = (Math.random() - 0.5) * 4.4;
+      this.motePositions[i * 3 + 1] = 0.35 + Math.random() * 1.95;
+      this.motePositions[i * 3 + 2] = -0.75 + Math.random() * 1.65;
+      this.motePhases[i] = Math.random() * Math.PI * 2;
+    }
+    geo.setAttribute('position', new THREE.BufferAttribute(this.motePositions, 3));
+    const moteTex = makeSoftCircleTexture('rgba(255,226,150,0.9)', 'rgba(255,190,90,0)');
+    const mat = new THREE.PointsMaterial({
+      color: '#ffdf96',
+      size: 0.065,
+      map: moteTex,
+      transparent: true,
+      opacity: 0.52,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.motePoints = new THREE.Points(geo, mat);
+    this.motePoints.renderOrder = 2;
+    this.scene.add(this.motePoints);
+    this.disposables.push(geo, moteTex, mat);
   }
 
   private buildVfxPools(): void {
@@ -569,6 +696,30 @@ export class KioskScene {
         vy: 0.36 + Math.random() * 0.16,
         startX: 0,
         startZ: 0.22,
+      });
+    }
+
+    // Gentle warm steam wisps from the copper boiler upper valve
+    for (let i = 0; i < 6; i++) {
+      const mat = new THREE.SpriteMaterial({
+        map: steamTex,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      const sp = new THREE.Sprite(mat);
+      sp.scale.set(0.18, 0.18, 1);
+      sp.renderOrder = 2;
+      this.scene.add(sp);
+      this.disposables.push(mat);
+      this.boilerSteamPool.push({
+        mesh: sp,
+        age: (i / 6) * 2.1,
+        life: 1.9 + Math.random() * 0.7,
+        vx: 0.02 + (Math.random() - 0.5) * 0.05,
+        vy: 0.26 + Math.random() * 0.1,
+        startX: this.boilerVentAnchor.x,
+        startZ: this.boilerVentAnchor.z,
       });
     }
 
@@ -742,26 +893,47 @@ export class KioskScene {
     ]);
 
     if (this.disposed) return;
+    this.mountAssets(models, backdropTex, midTex, regTex, busyTex, sweetTex);
+  }
 
-    if (backdropTex && this.backdropMesh) {
+  private mountAssets(
+    models: { shell: THREE.Object3D | null; boiler: THREE.Object3D | null; props: THREE.Object3D | null },
+    backdropTex: THREE.Texture | null,
+    midTex: THREE.Texture | null,
+    regTex: THREE.Texture | null,
+    busyTex: THREE.Texture | null,
+    sweetTex: THREE.Texture | null,
+  ): void {
+    const applyTexQuality = (tex: THREE.Texture | null): THREE.Texture | null => {
+      if (!tex) return null;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.generateMipmaps = true;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.anisotropy = this.maxAnisotropy;
+      tex.needsUpdate = true;
+      return tex;
+    };
+
+    if (applyTexQuality(backdropTex) && this.backdropMesh) {
       const mat = this.backdropMesh.material as THREE.MeshBasicMaterial;
       mat.map = backdropTex;
       mat.color.set('#ffffff');
       mat.needsUpdate = true;
-      this.disposables.push(backdropTex);
+      this.disposables.push(backdropTex!);
     }
 
-    if (midTex && this.midgroundMesh) {
+    if (applyTexQuality(midTex) && this.midgroundMesh) {
       const mat = this.midgroundMesh.material as THREE.MeshBasicMaterial;
       mat.map = midTex;
       mat.visible = true;
       mat.needsUpdate = true;
-      this.disposables.push(midTex);
+      this.disposables.push(midTex!);
     }
 
-    if (regTex) this.customerTextures['regular-commuter'] = regTex;
-    if (busyTex) this.customerTextures['busy-commuter'] = busyTex;
-    if (sweetTex) this.customerTextures['sweet-tooth'] = sweetTex;
+    if (applyTexQuality(regTex)) this.customerTextures['regular-commuter'] = regTex!;
+    if (applyTexQuality(busyTex)) this.customerTextures['busy-commuter'] = busyTex!;
+    if (applyTexQuality(sweetTex)) this.customerTextures['sweet-tooth'] = sweetTex!;
 
     // Fallback procedural textures (only used when GLB lacks embedded PBR map)
     const woodTex = makeWoodTexture();
@@ -793,9 +965,12 @@ export class KioskScene {
     );
 
     let shadowCastersAssigned = 0;
+    let mountedModelCount = 0;
 
     const register = (root: THREE.Object3D | null) => {
       if (!root) return;
+      mountedModelCount++;
+      enforceMaterialColorSpaces(root, this.maxAnisotropy);
       this.scene.add(root);
       root.updateMatrixWorld(true);
       root.traverse((obj) => {
@@ -868,6 +1043,20 @@ export class KioskScene {
             existingStd.needsUpdate = true;
           }
 
+          // Rich metallic specular response on copper/brass hero fittings under warm RoomEnvironment IBL
+          if (
+            !isTransparentGlass &&
+            existingStd?.isMeshStandardMaterial &&
+            (/Boiler|Brass|Copper|Coin|Bell|Lever|Crank/i.test(m.name) || existingStd.metalness >= 0.5) &&
+            !/Label|DialFace|HeaterDial|Board|Plaque|SignFace/i.test(m.name)
+          ) {
+            existingStd.envMapIntensity = Math.max(existingStd.envMapIntensity ?? 1, 1.18);
+            if (typeof existingStd.roughness === 'number' && existingStd.metalness >= 0.5) {
+              existingStd.roughness = Math.min(existingStd.roughness, 0.42);
+            }
+            existingStd.needsUpdate = true;
+          }
+
           if ((m.name === 'CounterTop' || m.name === 'WindowSill' || m.name.startsWith('Trim')) && !hasPbrMap) {
             m.material = new THREE.MeshStandardMaterial({
               map: woodTex,
@@ -875,13 +1064,14 @@ export class KioskScene {
               metalness: 0.04,
             });
           } else if (clearGlass) {
-            // Lightweight MeshStandardMaterial glass (replaces heavy MeshPhysicalMaterial)
+            // Lightweight MeshStandardMaterial glass with crisp specular highlight
             const glassMat = new THREE.MeshStandardMaterial({
-              color: '#edf5fa',
-              roughness: 0.14,
-              metalness: 0.06,
+              color: '#eef7fc',
+              roughness: 0.09,
+              metalness: 0.08,
+              envMapIntensity: 1.35,
               transparent: true,
-              opacity: 0.24,
+              opacity: 0.22,
               depthWrite: false,
             });
             m.material = glassMat;
@@ -1007,6 +1197,8 @@ export class KioskScene {
     }
 
     // Trigger one clean shadow bake after models mount
+    this.modelsLoaded = mountedModelCount;
+    this.assetsReady = true;
     this.shadowDirty = true;
   }
 
@@ -1019,6 +1211,11 @@ export class KioskScene {
     if (spigotNode) {
       spigotNode.getWorldPosition(this.tmpVecA);
       this.spigotAnchor.copy(this.tmpVecA);
+    }
+    if (this.nodes.BoilerCopperStatic ?? this.nodes.CopperBoiler) {
+      const bNode = this.nodes.BoilerCopperStatic ?? this.nodes.CopperBoiler;
+      bNode.getWorldPosition(this.tmpVecA);
+      this.boilerVentAnchor.set(this.tmpVecA.x + 0.14, this.tmpVecA.y + 0.96, this.tmpVecA.z - 0.05);
     }
     if (this.nodes.CoinJar) {
       this.nodes.CoinJar.getWorldPosition(this.tmpVecA);
@@ -1158,20 +1355,25 @@ export class KioskScene {
 
   public setMobile(isMobile: boolean): void {
     this.isMobile = isMobile;
+    this.maxAnisotropy = Math.min(
+      this.renderer.capabilities.getMaxAnisotropy(),
+      this.isMobile ? 4 : 8,
+    );
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 2));
-    this.adjustCameraForAspect();
+    const size = this.getViewportSize();
+    this.adjustCameraForAspect(size.w, size.h);
   }
 
   public handleResize(): void {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
+    const { w, h } = this.getViewportSize();
     this.camera.aspect = w / h;
-    this.adjustCameraForAspect();
+    this.adjustCameraForAspect(w, h);
     this.renderer.setSize(w, h, false);
   }
 
-  private adjustCameraForAspect(): void {
-    const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+  private adjustCameraForAspect(width?: number, height?: number): void {
+    const size = width && height ? { w: width, h: height } : this.getViewportSize();
+    const aspect = size.w / Math.max(1, size.h);
     if (aspect < 1.55) {
       this.camBaseFov = 54;
       this.camBaseZ = 5.55;
@@ -1825,6 +2027,19 @@ export class KioskScene {
       entry.mat.emissiveIntensity = entry.baseEmissiveIntensity + tintAmt * 0.38;
     }
 
+    // Heater-reactive atmospheric tinting for illustrated 2.5D midground & customer planes
+    const warmBlend = Math.max(0, Math.min(1, (s.streetHeaterPct - 35) / 65)) * 0.22;
+    const frostBlend = s.isGustActive ? 0.16 : 0;
+    this.tmpColorA
+      .copy(this.whiteColor)
+      .lerp(this.portraitWarmColor, warmBlend)
+      .lerp(this.portraitFrostColor, frostBlend);
+
+    if (this.midgroundMesh) {
+      const mMat = this.midgroundMesh.material as THREE.MeshBasicMaterial;
+      mMat.color.copy(this.tmpColorA);
+    }
+
     // Customer 2.5D portrait shifts slightly right (+0.28) so the patio heater & terrier stay clearly visible on the left!
     const cust = s.activeCustomer;
     if (this.customerMesh) {
@@ -1835,6 +2050,7 @@ export class KioskScene {
           mat.map = tex;
           mat.needsUpdate = true;
         }
+        mat.color.copy(this.tmpColorA);
         this.customerMesh.visible = true;
         const eased = 1 - Math.pow(1 - cust.positionProgress, 3);
         const startX = -2.6;
@@ -1925,6 +2141,46 @@ export class KioskScene {
       this.snowPoints.geometry.attributes.position.needsUpdate = true;
     }
 
+    // Interior warm lantern dust motes drifting gently inside the kiosk
+    if (this.motePoints && !s.isPaused && !s.settings.reducedMotion) {
+      for (let i = 0; i < this.moteCount; i++) {
+        const idx = i * 3;
+        const ph = this.motePhases[i];
+        this.motePositions[idx] += Math.sin(this.elapsedSec * 0.45 + ph) * 0.045 * dtSec;
+        this.motePositions[idx + 1] += 0.035 * dtSec;
+        if (this.motePositions[idx + 1] > 2.35) {
+          this.motePositions[idx + 1] = 0.35;
+          this.motePositions[idx] = (Math.random() - 0.5) * 4.4;
+        }
+      }
+      this.motePoints.geometry.attributes.position.needsUpdate = true;
+    }
+
+    // Gentle warm steam wisps from the copper boiler upper valve
+    const emitBoilerSteam = s.boilerTempC >= 70;
+    for (const p of this.boilerSteamPool) {
+      p.age += dtSec;
+      if (p.age >= p.life) {
+        if (emitBoilerSteam) {
+          p.age = 0;
+          p.startX = this.boilerVentAnchor.x + (Math.random() - 0.5) * 0.08;
+          p.startZ = this.boilerVentAnchor.z + (Math.random() - 0.5) * 0.06;
+        } else {
+          (p.mesh.material as THREE.SpriteMaterial).opacity = 0;
+          continue;
+        }
+      }
+      const t = p.age / p.life;
+      p.mesh.position.set(
+        p.startX + Math.sin(t * 3.5 + p.startX * 8) * 0.05 + p.vx * p.age,
+        this.boilerVentAnchor.y + p.vy * p.age,
+        p.startZ,
+      );
+      const bScale = 0.14 + t * 0.28;
+      p.mesh.scale.set(bScale, bScale, 1);
+      (p.mesh.material as THREE.SpriteMaterial).opacity = emitBoilerSteam ? Math.sin(t * Math.PI) * 0.24 : 0;
+    }
+
     // Steam particles rising above hot brew (unscaled so steam stays alive softly)
     const emitSteam = Boolean(drink?.hasCup && (drink.isBrewing || drink.brewCompleted) && drink.temperatureC >= 60);
     for (const p of this.steamPool) {
@@ -2012,6 +2268,8 @@ export class KioskScene {
     this.renderer.setAnimationLoop(null);
     this.timer.dispose();
     this.unsubBursts?.();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
 
     const dom = this.renderer.domElement;
     dom.removeEventListener('pointermove', this.boundPointerMove);

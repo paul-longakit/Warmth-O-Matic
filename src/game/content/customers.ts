@@ -4,7 +4,7 @@ export const CUSTOMER_ARCHETYPES: Record<CustomerArchetypeId, CustomerArchetype>
   'regular-commuter': {
     id: 'regular-commuter',
     name: 'Regular Commuter',
-    texturePath: './cdn-assets/textures/customer_regular.webp',
+    texturePath: 'textures/customer_regular.webp',
     basePatienceMs: 60000,
     recipeWeights: {
       'rich-cocoa': 45,
@@ -43,7 +43,7 @@ export const CUSTOMER_ARCHETYPES: Record<CustomerArchetypeId, CustomerArchetype>
   'busy-commuter': {
     id: 'busy-commuter',
     name: 'Busy Commuter',
-    texturePath: './cdn-assets/textures/customer_busy.webp',
+    texturePath: 'textures/customer_busy.webp',
     basePatienceMs: 46000,
     recipeWeights: {
       'rich-cocoa': 50,
@@ -82,7 +82,7 @@ export const CUSTOMER_ARCHETYPES: Record<CustomerArchetypeId, CustomerArchetype>
   'sweet-tooth': {
     id: 'sweet-tooth',
     name: 'Sweet Tooth',
-    texturePath: './cdn-assets/textures/customer_sweet.webp',
+    texturePath: 'textures/customer_sweet.webp',
     basePatienceMs: 66000,
     recipeWeights: {
       'rich-cocoa': 15,

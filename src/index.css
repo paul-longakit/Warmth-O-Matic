@@ -300,6 +300,29 @@ input[type='range'].cozy-slider::-moz-range-thumb {
   100% { transform: translate(-50%, -60%); opacity: 0; }
 }
 
+@keyframes loaderSnowFall {
+  0% { transform: translateY(-10px) translateX(0); }
+  50% { transform: translateY(52vh) translateX(18px); }
+  100% { transform: translateY(108vh) translateX(-8px); }
+}
+
+@keyframes loaderSteamRise {
+  0%, 100% { transform: translateY(1px); opacity: 0.45; }
+  50% { transform: translateY(-3px); opacity: 0.92; }
+}
+
+.animate-loader-snow {
+  animation: loaderSnowFall 8s linear infinite;
+}
+
+.animate-loader-steam {
+  animation: loaderSteamRise 1.9s ease-in-out infinite;
+}
+
+.animate-loader-steam-delay {
+  animation: loaderSteamRise 2.2s ease-in-out -0.8s infinite;
+}
+
 .animate-gentle-pulse {
   animation: gentlePulse 1.8s ease-in-out infinite;
 }

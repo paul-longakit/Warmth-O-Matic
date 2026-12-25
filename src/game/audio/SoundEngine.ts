@@ -1,4 +1,5 @@
-import { resolveCdnAssetUrl } from '../../sdk/rundot';
+import { fetchCdnAssetBlob } from '../../sdk/rundot';
+import { AUDIO_FILES, type AudioPoolKey } from '../assets/AssetManifest';
 import type { DomainEvent, PlayerSettings } from '../types';
 import { dbToGain, pickNoRepeatIndex, sampleVariation, sliderToGain } from './audioMixer';
 
@@ -24,23 +25,7 @@ declare global {
   }
 }
 
-type PoolKey = 'bell' | 'cup' | 'coin' | 'plop' | 'wood' | 'metal' | 'uiClick' | 'uiOpen' | 'uiClose';
-
-const AUDIO_FILES: Record<PoolKey | 'music' | 'hearth' | 'wind' | 'pour', string[]> = {
-  music: ['audio/music_winter_loop.ogg'],
-  hearth: ['audio/amb_hearth_loop.ogg'],
-  wind: ['audio/amb_wind_loop.ogg'],
-  pour: ['audio/sfx_pour_loop.ogg'],
-  bell: ['audio/sfx_bell_01.ogg', 'audio/sfx_bell_02.ogg', 'audio/sfx_bell_03.ogg'],
-  cup: ['audio/sfx_cup_01.ogg', 'audio/sfx_cup_02.ogg', 'audio/sfx_cup_03.ogg'],
-  coin: ['audio/sfx_coin_01.ogg', 'audio/sfx_coin_02.ogg', 'audio/sfx_coin_03.ogg'],
-  plop: ['audio/sfx_plop_01.ogg', 'audio/sfx_plop_02.ogg'],
-  wood: ['audio/sfx_wood_01.ogg', 'audio/sfx_wood_02.ogg', 'audio/sfx_wood_03.ogg'],
-  metal: ['audio/sfx_metal_01.ogg', 'audio/sfx_metal_02.ogg'],
-  uiClick: ['audio/ui_click_01.ogg', 'audio/ui_click_02.ogg'],
-  uiOpen: ['audio/ui_open_01.ogg'],
-  uiClose: ['audio/ui_close_01.ogg'],
-};
+type PoolKey = AudioPoolKey;
 
 const MAX_SFX_VOICES = 14;
 const DUCK_GAIN = dbToGain(-9);
@@ -94,8 +79,9 @@ export class SoundEngine {
   private ambienceBus: GainNode | null = null;
   private uiBus: GainNode | null = null;
 
-  // Decoded CC0 audio buffers & take selection history
+  // Decoded CC0 audio buffers, preloaded raw bytes & take selection history
   private buffers: Map<string, AudioBuffer[]> = new Map();
+  private preloadedBytes: Map<string, ArrayBuffer> = new Map();
   private lastTakeIndex: Map<PoolKey, number> = new Map();
   private assetsLoadStarted = false;
 
@@ -126,6 +112,18 @@ export class SoundEngine {
   private suspendedByPause = false;
   private disposed = false;
   private pendingTimeouts: Set<number> = new Set();
+
+  /**
+   * Stores pre-downloaded .ogg ArrayBuffers gathered during the initial loading screen
+   * so SoundEngine decodes them instantaneously on unlock with zero runtime fetches.
+   */
+  public setPreloadedAudio(buffers: Map<string, ArrayBuffer>): void {
+    this.preloadedBytes = new Map(buffers);
+    if (this.ctx && !this.assetsLoadStarted && !this.disposed) {
+      this.assetsLoadStarted = true;
+      void this.loadAllCdnAssets();
+    }
+  }
 
   public unlock(): void {
     if (typeof window === 'undefined' || this.disposed) return;
@@ -512,17 +510,22 @@ export class SoundEngine {
   // ---------------------------------------------------------------------------
 
   private async loadAllCdnAssets(): Promise<void> {
-    const entries = Object.entries(AUDIO_FILES) as Array<[keyof typeof AUDIO_FILES, string[]]>;
+    const entries = Object.entries(AUDIO_FILES) as Array<[keyof typeof AUDIO_FILES, readonly string[]]>;
     await Promise.all(
       entries.map(async ([key, paths]) => {
         const decoded: AudioBuffer[] = [];
         for (const rel of paths) {
           if (this.disposed || !this.ctx) return;
           try {
-            const url = await resolveCdnAssetUrl(rel);
-            const res = await fetch(url);
-            if (!res.ok) continue;
-            const arr = await res.arrayBuffer();
+            const preloaded = this.preloadedBytes.get(rel);
+            let arr: ArrayBuffer;
+            if (preloaded) {
+              // Copy bytes because decodeAudioData detaches the passed ArrayBuffer
+              arr = preloaded.slice(0);
+            } else {
+              const blob = await fetchCdnAssetBlob(rel);
+              arr = await blob.arrayBuffer();
+            }
             if (this.disposed || !this.ctx) return;
             const buf = await this.ctx.decodeAudioData(arr);
             decoded.push(buf);
